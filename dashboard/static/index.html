@@ -512,6 +512,7 @@ footer {
     query: "",
     selectedId: null,
     selectedText: null,
+    openSeq: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -678,6 +679,7 @@ footer {
     for (const r of rows) {
       const b = document.createElement("button");
       b.className = "report-item" + (r.id === state.selectedId ? " sel" : "");
+      b.dataset.reportId = String(r.id);
       const title = r.fm.title || "(unparsed report)";
       const statusBadge = r.fm.status
         ? '<span class="badge ' + esc(r.fm.status) + '">' + esc(r.fm.status) + "</span>" : "";
@@ -697,12 +699,22 @@ footer {
     }
   }
 
+  function updateSelection() {
+    for (const item of $("report-list").querySelectorAll(".report-item")) {
+      item.classList.toggle("sel", Number(item.dataset.reportId) === state.selectedId);
+    }
+  }
+
   /* ---------- viewer ---------- */
   async function openReport(id) {
-    state.selectedId = id;
-    if (location.hash !== "#report-" + id) location.hash = "report-" + id;
-    renderList();
     const r = state.reports.find((x) => x.id === id);
+    if (!r) return;
+    const reqSeq = ++state.openSeq;
+    state.selectedId = id;
+    state.selectedText = null;
+    $("download-btn").disabled = true;
+    if (location.hash !== "#report-" + id) location.hash = "report-" + id;
+    updateSelection();
     $("viewer-empty").style.display = "none";
     const vc = $("viewer-content");
     vc.style.display = "flex";
@@ -723,9 +735,12 @@ footer {
     renderMetrics(r.metrics);
     try {
       const data = await api("/api/reports/" + id);
+      if (state.openSeq !== reqSeq || state.selectedId !== id) return;
       state.selectedText = data.report_text;
+      $("download-btn").disabled = false;
       renderMarkdown(data.report_text);
     } catch (err) {
+      if (state.openSeq !== reqSeq || state.selectedId !== id) return;
       $("v-body").textContent = "Failed to load report: " + err.message;
     }
   }
@@ -765,14 +780,15 @@ footer {
     if (state.selectedText == null) return;
     const r = state.reports.find((x) => x.id === state.selectedId);
     const name =
-      (r ? r.repo.replace("/", "_") + "_pr" + r.pr_number : "report_" + state.selectedId) +
+      (r ? r.repo.replace(/\//g, "_") + "_pr" + r.pr_number : "report_" + state.selectedId) +
       (r && r.fm.slug ? "_" + r.fm.slug : "") + ".md";
     const blob = new Blob([state.selectedText], { type: "text/markdown" });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = name;
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 
   /* ---------- ledgers ---------- */

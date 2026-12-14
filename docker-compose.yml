@@ -12,8 +12,13 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - KIMI_API_KEY=${KIMI_API_KEY:-}
       - NUMES_API_KEY=${NUMES_API_KEY:-}
       - OPENCODE_MODEL=${OPENCODE_MODEL:-openrouter/google/gemini-3.1-pro-preview}
+      # Optional per-token cost overrides (USD per 1M tokens)
+      - MODEL_COST_INPUT_PER_MTOK=${MODEL_COST_INPUT_PER_MTOK:-}
+      - MODEL_COST_OUTPUT_PER_MTOK=${MODEL_COST_OUTPUT_PER_MTOK:-}
+      - MODEL_COST_CACHE_READ_PER_MTOK=${MODEL_COST_CACHE_READ_PER_MTOK:-}
       # Database encryption key (Required)
       - DB_PASSPHRASE=${DB_PASSPHRASE}
       # Time window for pulling PRs
@@ -24,6 +29,9 @@ services:
       - ALLOWED_AUTHOR_ASSOCIATIONS=${ALLOWED_AUTHOR_ASSOCIATIONS:-COLLABORATOR,CONTRIBUTOR,MEMBER,OWNER}
       # Cap on concurrent PR reviews per cycle (0 = unlimited)
       - MAX_WORKER=${MAX_WORKER:-0}
+      # Backfill options
+      - FINDINGS_BUDGET=${FINDINGS_BUDGET:-10}
+      - BACKFILL_ENFORCE_AUTHOR=${BACKFILL_ENFORCE_AUTHOR:-0}
       # Repository to open PRs to with findings
       - REPORT_REPO=${REPORT_REPO:-myorg/security-audits}
       # E.g., "octocat/Hello-World"

@@ -18,10 +18,12 @@ Environment:
                   contain sensitive vulnerability details)
 """
 
+import hmac
 import json
 import os
 import subprocess
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -30,40 +32,72 @@ PASSPHRASE = os.environ.get("DB_PASSPHRASE", "")
 PORT = int(os.environ.get("DASHBOARD_PORT", "5001"))
 HOST = os.environ.get("DASHBOARD_HOST", "0.0.0.0")
 TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
+BUSY_TIMEOUT_MS = int(os.environ.get("DB_BUSY_TIMEOUT_MS", "5000"))
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+# Cache whether a given DB file (by path + device/inode) needs SQLCipher 3.x
+# compatibility mode so v3 databases do not waste a full 256k-iteration PBKDF2
+# v4 failure on every request.
+_compat_lock = threading.Lock()
+_compat_cache = {}
 
 
 class DatabaseError(Exception):
     pass
 
 
+def _db_file_key():
+    try:
+        st = os.stat(DB_PATH)
+        return (DB_PATH, st.st_dev, st.st_ino)
+    except OSError:
+        return (DB_PATH, None, None)
+
+
 def run_sql(query):
     """Run a read-only query against the encrypted DB and return stdout.
 
-    The database may be in SQLCipher 3.x format (created by older Bouncer
-    images whose Debian base shipped sqlcipher 3.x). SQLCipher 4.x clients
-    reject such files with "file is not a database" unless compatibility
-    mode is enabled, so on that specific error we retry with
-    cipher_compatibility = 3 (the pragma must come *after* PRAGMA key).
+    PRAGMA key and the SQL script are streamed via stdin so DB_PASSPHRASE never
+    appears in /proc/<pid>/cmdline. The database may be in SQLCipher 3.x format
+    (created by older Bouncer images whose Debian base shipped sqlcipher 3.x).
+    SQLCipher 4.x clients reject such files with "file is not a database" unless
+    compatibility mode is enabled, so on that specific error we retry with
+    cipher_compatibility = 3 (the pragma must come *after* PRAGMA key) and cache
+    which mode succeeded for this database file.
     """
     if not PASSPHRASE:
         raise DatabaseError("DB_PASSPHRASE is not set")
     if not os.path.isfile(DB_PATH):
         raise DatabaseError(f"database not found at {DB_PATH}")
     key = PASSPHRASE.replace("'", "''")
-    attempts = [
-        [f"PRAGMA key = '{key}';"],
-        [f"PRAGMA key = '{key}';", "PRAGMA cipher_compatibility = 3;"],
-    ]
+    file_key = _db_file_key()
+    with _compat_lock:
+        prefer_v3 = _compat_cache.get(file_key, False)
+
+    modes = [True, False] if prefer_v3 else [False, True]
     last_err = "sqlcipher query failed"
-    for pragmas in attempts:
-        cmd = ["sqlcipher", "-batch", "-list", "-noheader"]
-        for pragma in pragmas:
-            cmd += ["-cmd", pragma]
-        cmd += [DB_PATH, query]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    for use_v3 in modes:
+        lines = [
+            f".timeout {BUSY_TIMEOUT_MS}",
+            f"PRAGMA key = '{key}';",
+        ]
+        if use_v3:
+            lines.append("PRAGMA cipher_compatibility = 3;")
+        lines.append("PRAGMA query_only = ON;")
+        lines.append(query)
+        sql_input = "\n".join(lines) + "\n"
+
+        cmd = ["sqlcipher", "-bail", "-batch", "-list", "-noheader", DB_PATH]
+        try:
+            result = subprocess.run(
+                cmd, input=sql_input, capture_output=True, text=True, timeout=30
+            )
+        except FileNotFoundError as exc:
+            raise DatabaseError("sqlcipher CLI is not installed") from exc
         if result.returncode == 0:
+            with _compat_lock:
+                _compat_cache[file_key] = use_v3
             return result.stdout
         last_err = result.stderr.strip() or last_err
         if "file is not a database" not in result.stderr:
@@ -81,52 +115,68 @@ def unhex(value):
         return ""
 
 
-def fetch_reports():
-    """All report rows, newest first. report_text itself is not included."""
+def _parse_report_row(parts):
+    rid, repo_hex, pr, oid_hex, created, metrics_hex, text_len, head_hex = parts
+    metrics_raw = unhex(metrics_hex)
+    try:
+        metrics = json.loads(metrics_raw) if metrics_raw else None
+    except json.JSONDecodeError:
+        metrics = {"raw": metrics_raw}
+    return {
+        "id": int(rid),
+        "repo": unhex(repo_hex),
+        "pr_number": int(pr),
+        "head_oid": unhex(oid_hex),
+        "created_at": created,
+        "metrics": metrics,
+        "report_size": int(text_len or 0),
+        "report_head": unhex(head_hex),
+    }
+
+
+def fetch_reports_and_review_count():
+    """Fetch all report summaries and the tracked PR count in one SQLCipher call."""
     out = run_sql(
-        "SELECT id, hex(repo), pr_number, hex(COALESCE(head_oid, '')), "
-        "created_at, hex(COALESCE(metrics_json, '')), length(report_text), "
+        "SELECT 'C', count(*) FROM pr_reviews;\n"
+        "SELECT 'R', id, hex(repo), pr_number, hex(COALESCE(head_oid, '')), "
+        "created_at, hex(COALESCE(metrics_json, '')), "
+        "COALESCE(length(report_text), 0), "
         "hex(substr(COALESCE(report_text, ''), 1, 1024)) "
         "FROM pr_reports ORDER BY created_at DESC, id DESC;"
     )
     reports = []
+    reviews_tracked = 0
     for line in out.splitlines():
-        if not line.strip():
-            continue
-        # Strip the "ok" line SQLCipher 4.x prints for PRAGMA key
-        if line == "ok":
+        if not line.strip() or line == "ok":
             continue
         parts = line.split("|")
-        if len(parts) != 8:
-            continue
-        rid, repo_hex, pr, oid_hex, created, metrics_hex, text_len, head_hex = parts
-        metrics_raw = unhex(metrics_hex)
-        try:
-            metrics = json.loads(metrics_raw) if metrics_raw else None
-        except json.JSONDecodeError:
-            metrics = {"raw": metrics_raw}
-        reports.append({
-            "id": int(rid),
-            "repo": unhex(repo_hex),
-            "pr_number": int(pr),
-            "head_oid": unhex(oid_hex),
-            "created_at": created,
-            "metrics": metrics,
-            "report_size": int(text_len),
-            "report_head": unhex(head_hex),
-        })
+        if parts[0] == "C" and len(parts) == 2:
+            try:
+                reviews_tracked = int(parts[1])
+            except ValueError:
+                reviews_tracked = 0
+        elif parts[0] == "R" and len(parts) == 9:
+            reports.append(_parse_report_row(parts[1:]))
+    return reports, reviews_tracked
+
+
+def fetch_reports():
+    """All report rows, newest first. report_text itself is not included."""
+    reports, _ = fetch_reports_and_review_count()
     return reports
 
 
 def fetch_report(report_id):
     out = run_sql(
-        f"SELECT hex(COALESCE(report_text, '')) FROM pr_reports "
+        f"SELECT id, hex(COALESCE(report_text, '')) FROM pr_reports "
         f"WHERE id = {int(report_id)};"
     )
     for line in out.splitlines():
         if line == "ok" or not line.strip():
             continue
-        return unhex(line.strip())
+        parts = line.split("|", 1)
+        if len(parts) == 2:
+            return unhex(parts[1].strip())
     return None
 
 
@@ -173,7 +223,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _authorized(self):
         if not TOKEN:
             return True
-        return self.headers.get("Authorization") == f"Bearer {TOKEN}"
+        auth = self.headers.get("Authorization") or ""
+        return hmac.compare_digest(auth, f"Bearer {TOKEN}")
 
     def _send_json(self, payload, status=200):
         body = json.dumps(payload).encode("utf-8")
@@ -202,9 +253,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif path == "/api/health":
                 self._send_json({"ok": True, "auth": bool(TOKEN)})
             elif path == "/api/reports":
+                reports, reviews_tracked = fetch_reports_and_review_count()
                 self._send_json({
-                    "reports": fetch_reports(),
-                    "reviews_tracked": fetch_review_count(),
+                    "reports": reports,
+                    "reviews_tracked": reviews_tracked,
                 })
             elif path.startswith("/api/reports/"):
                 report_id = path.rsplit("/", 1)[-1]
@@ -246,6 +298,7 @@ def main():
         print("ERROR: DB_PASSPHRASE environment variable is not set.", file=sys.stderr)
         sys.exit(1)
     server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
+    server.daemon_threads = True
     print(f"Bouncer dashboard listening on http://{HOST}:{PORT} (db: {DB_PATH})")
     if not TOKEN:
         print("WARNING: DASHBOARD_TOKEN is not set — the dashboard is "

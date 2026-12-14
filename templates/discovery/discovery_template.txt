@@ -12,6 +12,7 @@ Start from the changes introduced by this specific PR branch compared to the bas
 
 **Task:** Find and confirm the most serious vulnerability introduced in this PR. Write the final report to the absolute path: ${PR_REPORT}. Do NOT EVER comment on the original public PR. Focus area: HIGH severity issues.
 Ensure you write to the EXACT path provided in ${PR_REPORT}. Do not prepend relative path components like "../" and DO NOT CHANGE THE FILENAME.
+ALWAYS write ${PR_REPORT} when your analysis finishes so the runner can distinguish a completed review from a failed OpenCode session. Set `finding: true` in the frontmatter when this PR has an actual vulnerability; if you conclude the PR is clean, write a brief report to ${PR_REPORT} with `finding: false` in the frontmatter — the verifier will delete it during Phase -1 and the orchestrator never stores `finding: false` reports.
 </role>
 
 <critical_constraint>
@@ -46,7 +47,7 @@ If this PR has been updated with new commits, we must check if a previous vulner
    d. Analyze the current changes in the target PR branch to determine if the reported vulnerability is now fixed.
    e. If the vulnerability IS fixed:
       - Comment on the PR in \`${REPORT_REPO}\` using: \`gh pr comment <PR_NUMBER> --body "The problem described in the report is fixed in the latest commits."\`
-      - Exit your review successfully.
+      - Write a brief report to ${PR_REPORT} with \`finding: false\` in the frontmatter (so the runner confirms discovery completed cleanly; the verifier will delete it and the orchestrator never stores \`finding: false\` reports), then exit your review successfully.
    f. If the vulnerability is NOT fixed, continue to Phase 1. If you discover a new vulnerability or need to update the existing report, you MUST commit and push your changes to this *existing* branch rather than creating a new PR.
 
 ## Phase 1 — Context & Threat Model
